@@ -1,0 +1,11 @@
+*&---------------------------------------------------------------------*
+*& Report ZISH_PROVISIONES
+*&---------------------------------------------------------------------*
+*&
+*&---------------------------------------------------------------------*
+REPORT zish_provisiones.
+
+
+INCLUDE zish_provisiones_top.
+INCLUDE zish_provisiones_scr.
+INCLUDE zish_provisiones_fun.

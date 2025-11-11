@@ -1,0 +1,34 @@
+*&---------------------------------------------------------------------*
+*&  Include           ZISH_PROVISIONES_TOP
+*&---------------------------------------------------------------------*
+TABLES:  nfal.
+
+TYPES:
+  BEGIN OF ty_falnr_index,
+    falnr      TYPE falnr,
+    kunnr      TYPE kunnr,
+    index_prov TYPE i,
+  END OF ty_falnr_index,
+  tt_falnr_index TYPE STANDARD TABLE OF ty_falnr_index.
+
+
+TYPES: BEGIN OF ty_log.
+TYPES: light LIKE icon-id.
+       INCLUDE TYPE zish_provision_h.
+*TYPES: wrbtr type wrbtr.
+*TYPES: waers type waers.
+       INCLUDE TYPE bapiret2.
+       TYPES: tipo  TYPE c.
+TYPES: END OF ty_log.
+
+TYPES: tt_log TYPE STANDARD TABLE OF ty_log.
+
+"Cabecera de provision
+DATA lt_head            TYPE STANDARD TABLE OF zish_provision_h.
+DATA lt_head_control    TYPE STANDARD TABLE OF zish_provision_h.
+DATA lt_falnr_index   TYPE tt_falnr_index.
+
+"Detalle de provision
+DATA lt_detail TYPE STANDARD TABLE OF zish_provision_d.
+
+DATA t_log TYPE tt_log.

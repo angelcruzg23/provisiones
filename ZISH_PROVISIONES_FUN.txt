@@ -1,0 +1,901 @@
+*&---------------------------------------------------------------------*
+*&  Include  zish_provisiones_fun
+*&---------------------------------------------------------------------*
+
+START-OF-SELECTION.
+
+  DATA:
+      lc_continue TYPE c .
+
+*  PERFORM validar_autorizacion.
+
+*  CLEAR lc_continue.
+*  PERFORM validar_job_r20 CHANGING lc_continue.
+*
+*  CHECK lc_continue EQ abap_true.
+
+  PERFORM buscar_epi_facturados.
+  PERFORM procesar_episodios.
+  PERFORM visualizar_log.
+
+FORM buscar_epi_facturados.
+
+  TYPES: ty_range_abrkz TYPE RANGE OF abrkz.
+
+  DATA range_abrkz TYPE RANGE OF abrkz.
+
+  DATA ls_historico TYPE zish_provi_histo.
+
+  DATA(so_statu) = VALUE ty_range_abrkz( ( sign = 'I' option = 'EQ' low = '1 ')
+                                         ( sign = 'I' option = 'EQ' low = '2 ') ).
+
+  DATA(lo_provision) = NEW zcl_ish_provision(
+    i_testrun = pa_test
+    i_einri   = pa_einri
+  ).
+
+  "Ejecutar solo en modo productivo
+  CHECK pa_test EQ space.
+
+  "Busqueda de facturas PGP
+  SELECT * FROM zcds_provi_facturada_nopgp
+    WHERE isheinri EQ @pa_einri
+    AND   falnr    IN @so_falnr
+    AND   fksto    EQ @space
+    AND   abrkz   IN @so_statu            " Estado de facturación
+  INTO TABLE @DATA(lt_facturas).
+
+  "Busqueda de facturas PGP
+  SELECT * FROM zcds_provi_facturada_pgp
+    WHERE isheinri EQ @pa_einri
+    AND   falnr    IN @so_falnr
+      "AND storn   EQ @space            " Filtro de anulación
+      AND abrkz   IN @so_statu            " Estado de facturación
+  APPENDING TABLE @lt_facturas.
+
+  " Eliminar los anulados o con notas de credito
+  DATA(lt_facturas_nc) = lt_facturas.
+  DELETE lt_facturas_nc WHERE vbtyp EQ 'M'.
+
+  DATA(lt_factura_nc_sakfn) = lt_facturas_nc[].
+  SORT lt_factura_nc_sakfn BY sfakn ASCENDING.
+  DELETE ADJACENT DUPLICATES FROM lt_factura_nc_sakfn COMPARING sfakn.
+
+  LOOP AT lt_factura_nc_sakfn INTO DATA(ls_nc_sfakn).
+    DELETE lt_facturas WHERE vbeln = ls_nc_sfakn-sfakn.
+    DELETE lt_facturas WHERE vbeln = ls_nc_sfakn-vbeln.
+  ENDLOOP.
+
+  DATA(lt_factura_nc_vgbel) = lt_facturas_nc[].
+  SORT lt_factura_nc_vgbel BY vgbel ASCENDING.
+  DELETE ADJACENT DUPLICATES FROM lt_factura_nc_sakfn COMPARING vgbel.
+
+  LOOP AT lt_factura_nc_vgbel INTO DATA(ls_nc_vgbel).
+
+    DELETE lt_facturas WHERE vbeln = ls_nc_vgbel-vgbel.
+    DELETE lt_facturas WHERE vbeln = ls_nc_vgbel-vbeln.
+
+  ENDLOOP.
+
+  DELETE ADJACENT DUPLICATES FROM lt_facturas COMPARING falnr .
+
+  LOOP AT lt_facturas INTO DATA(ls_facturados).
+    "Anular provisiones de episodios
+
+    PERFORM anular_documento_provision USING ls_facturados-einri ls_facturados-falnr ls_facturados-kunrg .
+
+  ENDLOOP.
+
+ENDFORM.
+
+FORM procesar_episodios.
+
+  CONSTANTS c_pipeline TYPE c VALUE '|'.
+
+  DATA lt_return        TYPE bapiret2_t.
+
+
+  DATA:
+    lv_belnr       TYPE belnr_d,
+    lv_gjahr       TYPE gjahr,
+    lc_doc_nuevo   TYPE boolean_flg,
+    lc_saknr_empty TYPE saknr,
+    lc_prctr_empty TYPE prctr,
+    lc_kostr       TYPE /siss/kh_kostr,
+    lv_bschl       TYPE tn27-bschls,
+    lv_shkzg       TYPE bseg-shkzg.
+
+  DATA:
+    lc_crear_provision TYPE c,
+    lc_grabar          TYPE c.
+
+  DATA:
+      ls_falnr_index TYPE ty_falnr_index.
+
+  "Busqueda de parametros de centro
+  SELECT SINGLE * INTO @DATA(lv_parametro_centro)
+  FROM tn27
+  WHERE einri EQ @pa_einri.
+
+  "Consultamos los episodios del centro sanitario
+  SELECT * FROM z_cds_provision_agg( p_einri = @pa_einri, p_falar = @pa_falar )
+    INTO TABLE @DATA(lt_prov_result)
+    WHERE falnr IN @so_falnr.
+
+  "DELETE lt_prov_result WHERE saknr IS INITIAL.
+
+  SORT lt_prov_result BY einri falnr kunnr.
+  LOOP AT lt_prov_result INTO DATA(ls_group).
+
+
+    PERFORM procesar_cebecera_provision USING ls_group-einri ls_group-falnr ls_group-kunnr lv_parametro_centro-blart
+                                        CHANGING ls_falnr_index.
+
+
+    IF ls_group-saknr IS NOT INITIAL .
+
+      IF ls_group-prctr IS NOT INITIAL.
+
+        ADD 1 TO ls_falnr_index-index_prov.
+
+        IF ls_group-wrbtr > 0.
+          lv_bschl = lv_parametro_centro-bschlh.
+          lv_shkzg = 'H'.
+        ELSE.
+          lv_bschl = lv_parametro_centro-bschls.
+          lv_shkzg = 'S'.
+        ENDIF.
+
+        "Detalle de la partida por el debe
+        APPEND VALUE zish_provision_d(
+          einri       = ls_group-einri
+          bukrs       = ls_group-einri
+          falnr       = ls_group-falnr
+          hkont       = ls_group-saknr
+          saknr       = ls_group-saknr
+          kostl       = ls_group-prctr
+          prctr       = ls_group-prctr
+          bschl       = lv_bschl
+          shkzg       = lv_shkzg
+          koart       = 'S'
+          kokrs       = '1000'
+          zuonr       = |{ ls_group-falnr }{ c_pipeline }{ ls_group-lfdbew }|
+          matnr       = ls_group-leist
+          wrbtr       = ls_group-wrbtr * -1
+          waers       = ls_group-waers
+          sgtxt       = lv_parametro_centro-sgtxt
+          menge       = 1
+          index_prov  = ls_falnr_index-index_prov
+        ) TO lt_detail.
+
+      ENDIF.
+      lc_kostr = ls_group-kostr.
+
+    ENDIF.
+
+    AT END OF kunnr.
+      "Consultamos los episodios del centro sanitario
+      SELECT * FROM z_cds_provision_agg_client( p_einri = @pa_einri,
+                                                p_falnr = @ls_group-falnr,
+                                                p_kunnr = @ls_group-kunnr )
+        INTO TABLE @DATA(lt_prov_result_cliente).
+
+      "totalización por cuenta contable
+      SELECT * FROM z_cds_provision_agg_saknr( p_einri = @pa_einri, p_falnr = @ls_group-falnr , p_kunnr = @ls_group-kunnr )
+        INTO TABLE @DATA(lt_prov_result_saknr).
+
+      "     Informar los registros que no tienen cuenta contable, mandarlo al log para que sean revisados posteriormente
+      lc_crear_provision = abap_true.
+      LOOP AT lt_prov_result_saknr INTO DATA(lw_prov_saknr)
+      WHERE saknr = lc_saknr_empty.
+        "IF sy-subrc IS INITIAL .
+
+        IF lw_prov_saknr-wrbtr NE 0.
+          "Informar de error para notificar que episodio & posee datos sin determinación de cuenta
+          READ TABLE lt_head INTO DATA(ls_head) WITH KEY falnr = ls_group-falnr.
+          PERFORM registrar_log_error_cuenta USING ls_head lw_prov_saknr-wrbtr lw_prov_saknr-waers.
+
+          "Restar el valor de la tabla de resultado de cliente
+          READ TABLE lt_prov_result_cliente ASSIGNING FIELD-SYMBOL(<fs_result>) INDEX 1.
+          IF sy-subrc IS INITIAL.
+            <fs_result>-wrbtr = <fs_result>-wrbtr - lw_prov_saknr-wrbtr.
+          ENDIF.
+
+          "CLEAR lc_crear_provision.
+        ENDIF .
+      ENDLOOP.
+      "ENDIF.
+
+      "     Informar los registros que no tienen centro de beneficio, mandarlo al log para que sean revisados posteriormente
+
+      "totalización por cuenta contable
+      SELECT * FROM z_cds_provision_agg_prctr( p_einri = @pa_einri, p_falnr = @ls_group-falnr , p_kunnr = @ls_group-kunnr )
+        INTO TABLE @DATA(lt_prov_result_prctr).
+
+      lc_crear_provision = abap_true.
+      LOOP AT lt_prov_result_prctr INTO DATA(lw_prov_prctr)
+      WHERE  prctr = lc_prctr_empty.
+        " IF sy-subrc IS INITIAL .
+        IF lw_prov_prctr-wrbtr NE 0.
+          "Informar de error para notificar que episodio & posee datos sin determinación de cuenta
+          READ TABLE lt_head INTO ls_head WITH KEY falnr = ls_group-falnr.
+          PERFORM registrar_log_error_cebe USING ls_head lw_prov_prctr-wrbtr lw_prov_prctr-waers.
+
+          "Restar el valor de la tabla de resultado de cliente
+          READ TABLE lt_prov_result_cliente ASSIGNING <fs_result> INDEX 1.
+          IF sy-subrc IS INITIAL.
+            <fs_result>-wrbtr = <fs_result>-wrbtr - lw_prov_prctr-wrbtr.
+          ENDIF.
+
+          "CLEAR lc_crear_provision.
+        ENDIF .
+        " ENDIF.
+      ENDLOOP.
+
+      "Si hay registros para provisionar seguir y generar provision
+      IF  lc_crear_provision EQ abap_true AND lines( lt_detail ) GT 0 .
+
+        LOOP AT lt_prov_result_cliente INTO DATA(lw_prov_cliente).
+
+          READ TABLE lt_detail INTO DATA(ls_detail) INDEX 1.
+
+          ADD 1 TO ls_falnr_index-index_prov.
+
+          IF lw_prov_cliente-wrbtr > 0.
+            lv_bschl = '01'.
+            lv_shkzg = 'S'.
+          ELSE.
+            lv_bschl = '11'.
+            lv_shkzg = 'H'.
+          ENDIF.
+
+          "Detalle de la partida por el haber
+          APPEND VALUE zish_provision_d(
+              einri       = lw_prov_cliente-einri
+              falnr       = lw_prov_cliente-falnr
+              hkont       = lw_prov_cliente-akont
+              saknr       = lw_prov_cliente-akont
+              prctr       = ls_detail-prctr
+              kostl       = ls_detail-kostl
+              bschl       = lv_bschl
+              shkzg       = lv_shkzg
+              koart       = 'D'
+              xmwst       = 'X'
+              kunnr       = lw_prov_cliente-kunnr
+              wrbtr       = lw_prov_cliente-wrbtr
+              zterm       = lw_prov_cliente-zterm
+              sgtxt       = lv_parametro_centro-sgtxt
+              waers       = lw_prov_cliente-waers
+              index_prov  = ls_falnr_index-index_prov
+        ) TO lt_detail.
+
+        ENDLOOP.
+
+        CLEAR lc_doc_nuevo.
+        PERFORM validar_doc_provisionado USING pa_einri lw_prov_cliente-falnr lw_prov_cliente-kunnr lw_prov_cliente-wrbtr
+                                         CHANGING lc_doc_nuevo.
+
+        IF  lc_doc_nuevo EQ abap_true.
+
+          "Crear Documento Provision
+          CLEAR: lv_belnr, lv_gjahr.
+          PERFORM crear_documento USING lt_head lt_detail lv_parametro_centro-blart
+                                  CHANGING lv_belnr lv_gjahr lt_return.
+
+          PERFORM registrar_log   TABLES lt_head  lt_return
+                                  USING lw_prov_cliente-wrbtr
+                                        lw_prov_cliente-waers
+                                        lc_kostr
+                                  CHANGING lc_grabar.
+          IF lc_grabar EQ abap_true.
+            PERFORM registrar_db  TABLES lt_head lt_detail USING lw_prov_cliente-wrbtr lw_prov_cliente-waers.
+          ENDIF.
+
+        ENDIF.
+
+      ENDIF.
+      CLEAR: lt_head, lt_detail, lc_grabar.
+
+    ENDAT.
+
+    AT END OF falnr.
+      "Validar si existen cambios de aseguradora para anular los documentos generados que no correspondan a la aseguradora
+      PERFORM validar_cambios_episodios .
+    ENDAT.
+
+  ENDLOOP.
+
+
+ENDFORM.
+
+FORM validar_cambios_episodios.
+
+  "Borrar registros que no tienen documento de provision creado
+  DELETE lt_head_control WHERE belnr IS INITIAL.
+
+  CHECK lt_head_control IS NOT INITIAL AND pa_test EQ space.
+
+  "Buscar en la tabla de historico de prestaciones si hay combinaciones distintas de aseguradora, episodio
+  SELECT einri, falnr, kunnr INTO TABLE @DATA(lt_historico)
+  FROM zish_provision_h
+  FOR ALL ENTRIES IN @lt_head_control
+  WHERE einri EQ @lt_head_control-einri
+  AND   falnr EQ @lt_head_control-falnr.
+
+  LOOP AT lt_historico INTO DATA(ls_historico).
+
+    READ TABLE lt_head_control TRANSPORTING NO FIELDS
+    WITH KEY einri = ls_historico-einri
+             falnr = ls_historico-falnr
+             kunnr = ls_historico-kunnr.
+
+    IF sy-subrc IS NOT INITIAL.
+      "Si el cliente que ya estaba creado en el historico no existe, anular la provisión
+      PERFORM anular_documento_provision USING ls_historico-einri ls_historico-falnr ls_historico-kunnr.
+    ENDIF.
+  ENDLOOP.
+
+  CLEAR: lt_head_control.
+
+ENDFORM.
+
+FORM procesar_cebecera_provision USING i_einri i_falnr i_kunnr i_blart
+                                 CHANGING ls_falnr_index TYPE ty_falnr_index.
+
+
+  " Buscar si ya existe cabecera para el episodio
+  READ TABLE lt_head WITH KEY einri = i_einri falnr = i_falnr kunnr = i_kunnr TRANSPORTING NO FIELDS.
+  IF sy-subrc <> 0.
+    APPEND VALUE zish_provision_h(
+      einri = i_einri
+      falnr = i_falnr
+      kunnr = i_kunnr
+      blart = i_blart
+      bldat = pa_bldat
+      budat = pa_budat
+      bukrs = pa_einri
+    ) TO lt_head.
+
+    APPEND LINES OF lt_head TO lt_head_control.
+
+    READ TABLE lt_falnr_index INTO ls_falnr_index
+    WITH KEY falnr = i_falnr
+             kunnr = i_kunnr.
+    IF sy-subrc IS NOT INITIAL.
+      APPEND INITIAL LINE TO lt_falnr_index ASSIGNING FIELD-SYMBOL(<fs_falnr_index>).
+      <fs_falnr_index>-falnr = i_falnr.
+      <fs_falnr_index>-kunnr = i_kunnr.
+
+      ls_falnr_index = <fs_falnr_index>.
+    ENDIF.
+
+  ENDIF.
+
+ENDFORM.
+
+FORM validar_doc_provisionado   USING       i_einri i_falnr i_kunnr i_wrbtr
+                                CHANGING    cc_doc_nuevo.
+
+  SELECT SINGLE * INTO @DATA(ls_provision)
+  FROM zish_provision_h
+  WHERE einri   EQ @i_einri
+  AND   falnr   EQ @i_falnr
+  AND   kunnr   EQ @i_kunnr.
+
+  "Si no existe el reigistro, retorna como nuevo
+  IF sy-subrc IS NOT INITIAL.
+    cc_doc_nuevo = abap_true.
+    EXIT.
+  ENDIF.
+
+  "Si el monto es diferente, anular provision actual
+  IF ls_provision-wrbtr NE i_wrbtr.
+
+    PERFORM anular_documento_provision USING i_einri i_falnr i_kunnr.
+
+    "Crear nuevo documento
+    cc_doc_nuevo = abap_true.
+
+  ELSE.
+
+    "Registrar log de ya provisionado
+    PERFORM registrar_log_provisionado USING ls_provision .
+
+  ENDIF.
+
+
+ENDFORM.
+
+FORM anular_documento_provision USING i_einri i_falnr i_kunnr.
+
+  DATA ls_historico TYPE zish_provi_histo.
+  DATA lc_message   TYPE string.
+  DATA lc_subrc     TYPE sysubrc.
+
+
+
+  SELECT SINGLE * INTO @DATA(ls_provision)
+  FROM zish_provision_h
+  WHERE einri = @i_einri
+  AND   falnr = @i_falnr
+  AND   kunnr = @i_kunnr.
+
+  CHECK sy-subrc IS INITIAL .
+
+  IF pa_test EQ space .
+    CLEAR: lc_message, lc_subrc.
+    DATA(lc_doc_anulacion) = NEW zcl_ish_provision( i_testrun = pa_test i_einri   = i_einri )->anular_provision(
+                            EXPORTING
+                             i_belnr = ls_provision-belnr
+                             i_gjahr = ls_provision-gjahr
+                           IMPORTING
+                             e_message = lc_message
+                             e_subrc   = lc_subrc
+                           ).
+
+  ELSE.
+    PERFORM registrar_log_anulado_test USING ls_provision ls_provision-belnr lc_message.
+    RETURN.
+
+  ENDIF.
+
+
+  IF lc_doc_anulacion IS NOT INITIAL.
+
+    PERFORM registrar_log_anulado USING ls_provision lc_doc_anulacion.
+
+    DELETE FROM zish_provision_h WHERE einri = ls_provision-einri
+                                 AND   falnr = ls_provision-falnr
+                                 AND   kunnr = ls_provision-kunnr.
+
+    DELETE FROM zish_provision_d WHERE einri = ls_provision-einri
+                                 AND   falnr = ls_provision-falnr
+                                 AND   kunnr = ls_provision-kunnr.
+
+    "Guarda el historial de documento con el anulado
+    CLEAR ls_historico.
+    MOVE-CORRESPONDING ls_provision TO ls_historico.
+    ls_historico-belnr_a = lc_doc_anulacion.
+
+    MODIFY zish_provi_histo FROM ls_historico.
+
+    COMMIT WORK.
+
+  ELSE.
+
+    PERFORM registrar_log_anulado_error USING ls_provision lc_message.
+
+  ENDIF.
+
+ENDFORM.
+
+FORM registrar_db TABLES it_head    TYPE ztt_zish_provision_h
+                         it_detail  TYPE ztt_zish_provision_d
+                  USING i_wrbtr i_waers.
+
+  "Guardar solo cuando sea proceso en productivo
+  CHECK pa_test EQ space.
+
+
+  READ TABLE it_head ASSIGNING FIELD-SYMBOL(<fs_head>) INDEX 1.
+  IF sy-subrc = 0.
+    <fs_head>-wrbtr = i_wrbtr .
+    <fs_head>-waers = i_waers.
+    LOOP AT it_detail ASSIGNING FIELD-SYMBOL(<fs_detail>).
+      <fs_detail>-kunnr = <fs_head>-kunnr.
+    ENDLOOP.
+
+    READ TABLE lt_head_control ASSIGNING FIELD-SYMBOL(<fs_head_control>)
+    WITH KEY einri = <fs_head>-einri
+             falnr = <fs_head>-falnr
+             kunnr = <fs_head>-kunnr.
+    IF sy-subrc IS INITIAL.
+      <fs_head_control>-belnr = <fs_head>-belnr.
+    ENDIF.
+  ENDIF.
+
+  MODIFY zish_provision_h FROM TABLE it_head.
+  MODIFY  zish_provision_d FROM TABLE it_detail.
+
+  COMMIT WORK.
+
+ENDFORM.
+
+FORM registrar_log   TABLES it_head     TYPE ztt_zish_provision_h
+                            it_return   TYPE bapiret2_t
+                     USING i_wrbtr
+                           i_waers
+                           i_kostr
+                     CHANGING c_grabar .
+
+
+  IF lines( it_return ) EQ 0.
+
+    READ TABLE it_head INTO DATA(ls_head) INDEX 1.
+    APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+    MOVE-CORRESPONDING ls_head      TO <fs_log>.
+    <fs_log>-message = 'Documento provisionado con exito'.
+
+    <fs_log>-wrbtr = i_wrbtr.
+    <fs_log>-kostr = i_kostr.
+    <fs_log>-waers = i_waers.
+    <fs_log>-light = '@08@' .
+
+
+    IF <fs_log>-light EQ '@08@'.
+      c_grabar = abap_true.
+    ENDIF.
+
+    EXIT.
+
+  ENDIF.
+
+  LOOP AT it_return INTO DATA(ls_return).
+
+    READ TABLE it_head INTO ls_head INDEX 1.
+
+    APPEND INITIAL LINE TO t_log ASSIGNING <fs_log>.
+    MOVE-CORRESPONDING ls_head      TO <fs_log>.
+    MOVE-CORRESPONDING ls_return    TO <fs_log>.
+
+    <fs_log>-wrbtr = i_wrbtr.
+    <fs_log>-waers = i_waers.
+
+    <fs_log>-light = SWITCH icon_d( <fs_log>-type
+        WHEN 'E' THEN '@0A@'
+        WHEN 'W' THEN '@09@'
+        WHEN 'S' THEN '@08@') .
+
+    IF <fs_log>-light EQ '@08@'.
+      c_grabar = abap_true.
+    ENDIF.
+
+    PERFORM registrar_log_error_s4 USING ls_head i_wrbtr i_waers ls_return-message.
+
+  ENDLOOP.
+
+ENDFORM.
+
+FORM registrar_log_anulado USING i_head     TYPE zish_provision_h
+                                 i_anulado  TYPE belnr_d.
+
+  APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+  MOVE-CORRESPONDING i_head      TO <fs_log>.
+  <fs_log>-mandt = sy-mandt.
+  <fs_log>-message = |Documento de provisión: { i_head-belnr }  anulado con éxito | .
+  <fs_log>-message_v1 = i_anulado.
+  <fs_log>-light   = '@09@'.
+
+ENDFORM.
+
+FORM registrar_log_anulado_test USING  i_head     TYPE zish_provision_h
+                                       i_doc
+                                        i_message  TYPE string.
+
+  APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+  MOVE-CORRESPONDING i_head      TO <fs_log>.
+  <fs_log>-mandt = sy-mandt.
+  <fs_log>-message = |TEST: Documento { i_doc } será  anulado por diferencia de valores  | .
+  <fs_log>-light   = '@09@'.
+
+ENDFORM.
+
+FORM registrar_log_anulado_error USING  i_head     TYPE zish_provision_h
+                                        i_message  TYPE string.
+
+  APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+  MOVE-CORRESPONDING i_head      TO <fs_log>.
+  <fs_log>-mandt = sy-mandt.
+  <fs_log>-message = |Documento no anulado: { i_message }  | .
+
+  <fs_log>-light   = '@0A@'.
+
+ENDFORM.
+
+
+FORM registrar_log_provisionado USING i_head TYPE zish_provision_h.
+
+  APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+  MOVE-CORRESPONDING i_head      TO <fs_log>.
+  <fs_log>-mandt = sy-mandt.
+  <fs_log>-message = 'Documentado ya provisionado'.
+  <fs_log>-light   = '@09@'.
+
+  READ TABLE lt_head_control ASSIGNING FIELD-SYMBOL(<fs_control>)
+  WITH KEY einri = <fs_log>-einri
+           falnr = <fs_log>-falnr
+           kunnr = <fs_log>-kunnr .
+  CHECK sy-subrc IS INITIAL.
+  <fs_control>-belnr = i_head-belnr.
+
+ENDFORM.
+
+
+FORM registrar_log_error_s4 USING i_head i_wrbtr i_waers i_mensaje.
+
+  DATA ls_prov_log      TYPE zish_provi_log.
+  DATA lc_saknr_inicial TYPE saknr.
+
+  APPEND INITIAL LINE TO t_log ASSIGNING FIELD-SYMBOL(<fs_log>).
+  MOVE-CORRESPONDING i_head      TO <fs_log>.
+  <fs_log>-wrbtr = i_wrbtr.
+  <fs_log>-waers = i_waers.
+  <fs_log>-mandt = sy-mandt.
+  <fs_log>-message = i_mensaje.
+  <fs_log>-light   = '@0A@'.
+
+  IF pa_test EQ abap_true.
+    "Guardar en tabla las prestaciones con errores
+    MOVE-CORRESPONDING i_head TO ls_prov_log.
+    ls_prov_log-erdat = sy-datum.
+    ls_prov_log-erzet = sy-uzeit.
+    ls_prov_log-uname = sy-uname.
+
+    SELECT einri, falnr, lnrls, kostr INTO TABLE @DATA(lt_r20)
+    FROM /siss/ishpa_r20
+    WHERE einri EQ @ls_prov_log-einri
+    AND   falnr EQ @ls_prov_log-falnr
+    AND   kunnr EQ @ls_prov_log-kunnr
+    AND   saknr EQ @lc_saknr_inicial.
+
+    LOOP AT lt_r20 INTO DATA(ls_r20).
+      MOVE-CORRESPONDING ls_r20 TO ls_prov_log.
+      ls_prov_log-message = i_mensaje.
+      MODIFY zish_provi_log FROM ls_prov_log.
+    ENDLOOP.
+
+    COMMIT WORK.
+  ENDIF.
+ENDFORM.
+
+FORM registrar_log_error_cuenta USING i_head TYPE zish_provision_h i_wrbtr i_waers.
+
+  CONSTANTS c_cuenta TYPE c VALUE 'C'.
+
+  DATA ls_prov_log      TYPE zish_provi_log.
+  DATA lc_saknr_inicial TYPE saknr.
+
+  READ TABLE t_log ASSIGNING FIELD-SYMBOL(<fs_log>)
+  WITH KEY einri = i_head-einri
+           falnr = i_head-falnr
+           kunnr = i_head-kunnr
+           tipo  = c_cuenta.
+  IF sy-subrc IS INITIAL.
+    ADD i_wrbtr TO <fs_log>-wrbtr .
+  ELSE.
+
+    APPEND INITIAL LINE TO t_log ASSIGNING <fs_log>.
+    MOVE-CORRESPONDING i_head      TO <fs_log>.
+    <fs_log>-wrbtr = i_wrbtr.
+    <fs_log>-waers = i_waers.
+    <fs_log>-mandt = sy-mandt.
+    <fs_log>-message = 'Episodio contiene posiciones sin determinación de cuenta contable'.
+    <fs_log>-message_v1 = 'Validar combinación en tabla C910'.
+    <fs_log>-message_v2 = 'Revisar transacción ZISH_PROVISIONES_REP'.
+    <fs_log>-light   = '@0A@'.
+
+    IF pa_test EQ abap_true.
+      "Guardar en tabla las prestaciones con errores
+      MOVE-CORRESPONDING i_head TO ls_prov_log.
+      ls_prov_log-erdat = sy-datum.
+      ls_prov_log-erzet = sy-uzeit.
+      ls_prov_log-uname = sy-uname.
+
+      SELECT einri, falnr, lnrls, kostr INTO TABLE @DATA(lt_r20)
+      FROM /siss/ishpa_r20
+      WHERE einri EQ @ls_prov_log-einri
+      AND   falnr EQ @ls_prov_log-falnr
+      AND   kunnr EQ @ls_prov_log-kunnr
+      AND   saknr EQ @lc_saknr_inicial.
+
+      LOOP AT lt_r20 INTO DATA(ls_r20).
+        MOVE-CORRESPONDING ls_r20 TO ls_prov_log.
+        ls_prov_log-message = 'Episodio contiene posiciones sin determinación de cuenta contable'.
+        MODIFY zish_provi_log FROM ls_prov_log.
+      ENDLOOP.
+
+      COMMIT WORK.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+FORM registrar_log_error_cebe USING i_head TYPE zish_provision_h i_wrbtr i_waers.
+
+  CONSTANTS c_cebe TYPE c VALUE 'B'.
+
+  DATA ls_prov_log      TYPE zish_provi_log.
+  DATA lc_prctr_inicial TYPE prctr.
+
+  READ TABLE t_log ASSIGNING FIELD-SYMBOL(<fs_log>)
+  WITH KEY einri = i_head-einri
+           falnr = i_head-falnr
+           kunnr = i_head-kunnr
+           tipo  = c_cebe.
+  IF sy-subrc IS INITIAL.
+    ADD i_wrbtr TO <fs_log>-wrbtr.
+  ELSE.
+    APPEND INITIAL LINE TO t_log ASSIGNING <fs_log>.
+    MOVE-CORRESPONDING i_head      TO <fs_log>.
+    <fs_log>-wrbtr = i_wrbtr.
+    <fs_log>-waers = i_waers.
+    <fs_log>-mandt = sy-mandt.
+    <fs_log>-message = 'Episodio contiene posiciones sin determinación de centro de beneficio'.
+    <fs_log>-message_v1 = 'Revisar transacción ZISH_PROVISIONES_REP'.
+    <fs_log>-message_v2 = ''.
+    <fs_log>-light   = '@0A@'.
+
+    IF pa_test EQ abap_true.
+      "Guardar en tabla las prestaciones con errores
+      MOVE-CORRESPONDING i_head TO ls_prov_log.
+      ls_prov_log-erdat = sy-datum.
+      ls_prov_log-erzet = sy-uzeit.
+      ls_prov_log-uname = sy-uname.
+
+      SELECT einri, falnr, lnrls, kostr INTO TABLE @DATA(lt_r20)
+      FROM /siss/ishpa_r20
+      WHERE einri EQ @ls_prov_log-einri
+      AND   falnr EQ @ls_prov_log-falnr
+      AND   kunnr EQ @ls_prov_log-kunnr
+      AND   prctr EQ @lc_prctr_inicial.
+
+      LOOP AT lt_r20 INTO DATA(ls_r20).
+        MOVE-CORRESPONDING ls_r20 TO ls_prov_log.
+        ls_prov_log-message = 'Episodio contiene posiciones sin determinación de centro de beneficio'.
+        MODIFY zish_provi_log FROM ls_prov_log.
+      ENDLOOP.
+
+      COMMIT WORK.
+    ENDIF.
+  ENDIF.
+
+ENDFORM.
+
+
+FORM crear_documento USING it_head it_detail i_blart
+                     CHANGING cv_belnr cv_gjahr ct_return.
+
+
+
+  "Declaración
+  DATA(lo_provision) = NEW zcl_ish_provision(
+    i_testrun = pa_test
+    i_einri   = pa_einri
+  ).
+
+  "Crear provisión
+  lo_provision->crear_provision(
+    EXPORTING
+      i_einri     = pa_einri
+      i_blart     = i_blart
+      i_bldat     = pa_bldat
+      i_budat     = pa_budat
+      it_cabecera = it_head
+      it_detalle  = it_detail
+    IMPORTING
+      e_belnr     = cv_belnr
+      e_gjahr     = cv_gjahr
+      et_return   = ct_return
+  ).
+
+  IF cv_belnr IS NOT INITIAL.
+    READ TABLE lt_head ASSIGNING FIELD-SYMBOL(<fs_head>) INDEX 1 .
+    <fs_head>-belnr = cv_belnr.
+    <fs_head>-gjahr = cv_gjahr.
+
+    CLEAR ct_return.
+
+  ENDIF.
+
+ENDFORM.
+
+FORM ejecutar.
+
+
+
+
+ENDFORM.
+
+FORM visualizar_log.
+
+  DATA ls_layout_key TYPE salv_s_layout_key.
+
+  TRY.
+      cl_salv_table=>factory(
+        IMPORTING
+          r_salv_table   = DATA(lo_salv)                          " Basis Class Simple ALV Tables
+        CHANGING
+          t_table        = t_log
+      ).
+    CATCH cx_salv_msg INTO DATA(lo_cx). " ALV: General Error Class with Message
+  ENDTRY.
+
+  lo_salv->get_functions(  )->set_all( ).
+
+  " Habilitar la gestión de layouts (esto activa el selector de columnas)
+  DATA(lo_layout) = lo_salv->get_layout( ).
+
+  ls_layout_key-report = sy-repid.
+  lo_layout->set_key( ls_layout_key ).
+  lo_layout->set_save_restriction( if_salv_c_layout=>restrict_none ).
+  " Opciones: restrict_none (sin restricción)
+  "          restrict_user_dependant (solo usuario)
+  "          restrict_user_independant (global)
+  IF sy-batch IS NOT INITIAL.
+    lo_layout->set_initial_layout( '/ERRORES' ). "Nombre exacto de la variante
+  ENDIF.
+
+  TRY.
+      lo_salv->get_columns(  )->get_column( 'WRBTR_H' )->set_currency_column( 'WAERS_H' ).
+      lo_salv->get_columns(  )->set_optimize( ).
+    CATCH cx_salv_not_found INTO DATA(cx_not_found).
+
+    CATCH cx_salv_data_error INTO DATA(cx_data_error).
+  ENDTRY.
+
+  lo_salv->display(  ).
+ENDFORM.
+*&---------------------------------------------------------------------*
+*&      Form  VALIDAR_AUTORIZACION
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM validar_autorizacion .
+
+  IF pa_test EQ abap_true.
+    AUTHORITY-CHECK OBJECT 'ZPROVISION'
+             ID 'ACTVT' FIELD '03'.
+    IF sy-subrc <> 0.
+      MESSAGE e208(00) WITH TEXT-e10.
+      EXIT.
+    ENDIF.
+
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'ZPROVISION'
+         ID 'ACTVT' FIELD '01'.
+
+    IF sy-subrc <> 0.
+      MESSAGE e208(00) WITH TEXT-e11.
+      EXIT.
+    ENDIF.
+
+  ENDIF.
+ENDFORM.
+
+FORM validar_job_r20 CHANGING lc_continue.
+
+  CONSTANTS c_running TYPE c VALUE 'R'.
+
+
+  DATA: lv_r20     TYPE btcprog VALUE '/SISS/SERVICIOS_NO_FACT_JOB'.
+
+  SELECT h~jobname, h~jobcount, h~status, h~strtdate, h~strttime
+    FROM tbtco AS h INNER JOIN tbtcp AS p
+    ON  h~jobname   = p~jobname
+    AND h~jobcount  = p~jobcount
+    INTO TABLE @DATA(lt_jobs)
+   WHERE p~progname = @lv_r20
+     AND h~status   = @c_running.
+
+
+  IF sy-subrc = 0.
+    SORT lt_jobs BY strtdate DESCENDING strttime DESCENDING.
+    READ TABLE lt_jobs INTO DATA(ls_job) INDEX 1.
+    IF sy-subrc IS INITIAL.
+      CALL FUNCTION 'POPUP_TO_DISPLAY_TEXT'
+        EXPORTING
+          titel     = | Provisión de prestaciones por episodio |
+          textline1 = |El programa de provisiones no puede ejecutarse mientras el job |
+          textline2 = |{ ls_job-jobname } esté activo, intente más tarde |.
+
+    ENDIF.
+  ELSE.
+    lc_continue = abap_true.
+  ENDIF.
+
+
+
+
+ENDFORM.

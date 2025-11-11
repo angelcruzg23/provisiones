@@ -1,0 +1,13 @@
+*&---------------------------------------------------------------------*
+*&  Include           ZISH_PROVISIONES_SCR
+*&---------------------------------------------------------------------*
+SELECTION-SCREEN: BEGIN OF BLOCK b01 WITH FRAME TITLE text-t01.
+PARAMETERS: pa_einri type einri.
+SELECT-OPTIONS: so_falnr FOR nfal-falnr.
+PARAMETERS: pa_falar type FALLART OBLIGATORY.
+PARAMETERS: pa_budat TYPE budat OBLIGATORY,
+            pa_bldat TYPE bldat OBLIGATORY.
+
+PARAMETERS: pa_test  AS CHECKBOX DEFAULT 'X'.
+"PARAMETERS: pa_show  AS CHECKBOX .
+SELECTION-SCREEN: END OF BLOCK b01.
